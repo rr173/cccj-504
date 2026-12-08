@@ -3,6 +3,7 @@ package batchlog
 import (
 	"context"
 	"fmt"
+	"sort"
 
 	"github.com/ThreeDotsLabs/watermill"
 )
@@ -59,14 +60,23 @@ func (s *Store) RetentionBoundary(topic string) uint64 {
 }
 
 // Compact physically rewrites the topic log, removing the committed prefix up
-// to the retention boundary.
+// to the reclaimable floor.
 //
-// The effective reclaim floor is clamped to the topic's durable commit
-// watermark: a batch whose commit record is not yet durable is never reclaimed
-// even if a concurrent boundary value points past its reserved sequences.
+// The effective reclaim floor is the operator-configured retention boundary,
+// clamped twice:
+//
+//   - to the topic's durable commit watermark: a batch whose commit record is
+//     not yet durable is never reclaimed even if a concurrent boundary points
+//     past its reserved sequences;
+//   - to every enabled consumer group's acknowledged safe prefix: a message
+//     still owed by any group (including an offline one) cannot be reclaimed.
+//     Only the longest contiguous prefix acknowledged by all groups is
+//     removable.
+//
 // Prepare frames of batches still in flight (not yet in the committed map)
 // are carried verbatim into the rewritten log, so a concurrent multi-topic
-// commit can still finish and recover its data.
+// commit can still finish and recover its data. Consumer group events are
+// compacted into one self-describing state frame per group.
 //
 // Already open snapshots are unaffected because they hold their own immutable
 // copies. New snapshots opened after compaction do not read reclaimed
@@ -83,6 +93,9 @@ func (s *Store) Compact(ctx context.Context, topic string) (CompactReport, error
 		return CompactReport{}, err
 	}
 
+	// Serialize against EnableConsumerGroup and other rewrites. Group metadata
+	// appends (acks) take groupMu then writeMu, so they wait here rather than
+	// deadlocking.
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
 
@@ -97,6 +110,26 @@ func (s *Store) Compact(ctx context.Context, topic string) (CompactReport, error
 		reclaim = committedWM
 	}
 
+	// Snapshot every group's durable state and clamp the floor by their safe
+	// prefixes. The snapshot taken under groupMu stays stable through the
+	// rewrite because any ack that arrives meanwhile blocks on writeMu.
+	t.groupMu.Lock()
+	groupNames := make([]string, 0, len(t.groups))
+	groupStates := make(map[string]*groupState, len(t.groups))
+	for name, g := range t.groups {
+		groupNames = append(groupNames, name)
+		groupStates[name] = g
+		if g.watermark < reclaim {
+			reclaim = g.watermark
+		}
+	}
+	sort.Strings(groupNames)
+	groupFrames := make([][]byte, 0, len(groupNames))
+	for _, name := range groupNames {
+		groupFrames = append(groupFrames, encodeFrame(frameGroupState, encodeGroupState(groupStates[name])))
+	}
+	t.groupMu.Unlock()
+
 	frames, _, err := t.vol.Scan(ctx)
 	if err != nil {
 		return CompactReport{Topic: topic, Boundary: boundary, ReclaimFloor: reclaim},
@@ -109,20 +142,32 @@ func (s *Store) Compact(ctx context.Context, topic string) (CompactReport, error
 	s.committedMu.RLock()
 	committed := s.committedBatch
 
-	rewrite := make([][]byte, 0, len(frames))
+	rewrite := make([][]byte, 0, len(frames)+len(groupFrames))
 	report := CompactReport{Topic: topic, Boundary: boundary, ReclaimFloor: reclaim}
 
 	for _, fr := range frames {
-		keptFrames, reclaimed, orphan, err := s.filterTopicFrame(fr, topic, reclaim, committed, true)
-		if err != nil {
-			s.committedMu.RUnlock()
-			return report, fmt.Errorf("filter frame at offset %d in topic %q: %w", fr.Offset, topic, err)
+		switch fr.Type {
+		case frameGroupEnable, frameGroupAck, frameGroupState:
+			// The group event stream is replaced below by one compact state
+			// frame per group.
+			continue
+		default:
+			keptFrames, reclaimed, orphan, err := s.filterTopicFrame(fr, topic, reclaim, committed, true)
+			if err != nil {
+				s.committedMu.RUnlock()
+				return report, fmt.Errorf("filter frame at offset %d in topic %q: %w", fr.Offset, topic, err)
+			}
+			rewrite = append(rewrite, keptFrames...)
+			report.MessagesReclaimed += reclaimed
+			report.OrphanFramesDropped += orphan
 		}
-		rewrite = append(rewrite, keptFrames...)
-		report.MessagesReclaimed += reclaimed
-		report.OrphanFramesDropped += orphan
 	}
 	s.committedMu.RUnlock()
+
+	// Append compact group state at the tail: group events and message frames
+	// never interleave in the rewritten log, and recovery reads group state
+	// before rebuilding the index anyway.
+	rewrite = append(rewrite, groupFrames...)
 	report.FramesKept = len(rewrite)
 
 	if err := t.vol.Rewrite(ctx, rewrite); err != nil {
@@ -137,12 +182,14 @@ func (s *Store) Compact(ctx context.Context, topic string) (CompactReport, error
 			delete(t.index, seq)
 		}
 	}
+	t.floor = reclaim
 	t.indexMu.Unlock()
 
 	s.logger.Info("Topic log compacted", watermill.LogFields{
 		"topic":              topic,
 		"boundary":           boundary,
 		"reclaim_floor":      reclaim,
+		"groups":             len(groupNames),
 		"frames_kept":        report.FramesKept,
 		"messages_reclaimed": report.MessagesReclaimed,
 	})

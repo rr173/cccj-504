@@ -29,6 +29,25 @@
 //     log dropping exactly that committed prefix (and orphaned frames). New
 //     snapshots no longer read the cleaned range; already open snapshots keep
 //     reading their original content.
+//   - EnableConsumerGroup durably enables a persistent, per-topic consumer
+//     group. A new group starts at the first committed message still retained
+//     when it is enabled and also receives every later commit. Sessions
+//     opened with OpenConsumerSession let several workers of one group claim
+//     different messages in parallel: a message has a single confirmable
+//     delivery in the group at a time, abandoning a delivery or closing a
+//     session returns it for redelivery, and a superseded (stale) delivery
+//     can no longer acknowledge it. Acks are keyed by per-topic sequence, so
+//     records that share a UUID are still confirmed independently, and
+//     out-of-order acks complete exactly their own messages. All progress is
+//     durable: after reopening, acknowledged messages are never redelivered
+//     while unacknowledged ones can be claimed again. Different groups process
+//     the topic independently.
+//   - Compaction is group-aware: the physically reclaimed prefix can only be
+//     the longest contiguous prefix that lies within the operator boundary and
+//     has been acknowledged by every enabled group (offline groups included).
+//     Once a group fills its acknowledgement gap, the next Compact releases
+//     the additional space. Topics without an enabled group retain the
+//     original retention semantics.
 //
 // The default Store also implements message.Publisher: Publish writes a
 // single-topic batch (all messages of the call form one commit), so existing

@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -103,12 +107,49 @@ type topicState struct {
 	// topics have their own lock.
 	writeMu sync.Mutex
 
-	// indexMu guards cursor, boundary and the in-memory committed index.
-	// It is never held across disk I/O.
+	// indexMu guards cursor, boundary, floor and the in-memory committed
+	// index. It is never held across disk I/O.
 	indexMu  sync.RWMutex
 	cursor   uint64 // highest per-topic sequence reserved/committed
-	boundary uint64 // persisted retention boundary (seqs <= boundary reclaimable)
-	index    map[uint64]*indexedMessage
+	boundary uint64 // persisted operator retention boundary (seqs <= boundary reclaimable)
+	floor    uint64 // highest seq physically reclaimable (boundary clamped by
+	// the commit watermark and every enabled group's safe prefix)
+	index map[uint64]*indexedMessage
+
+	// groupMu guards the consumer group registry and, transitively, every
+	// group's watermark/pending/delivery bookkeeping. Lock order is always
+	// groupMu -> writeMu (never the reverse), so appending an acknowledgement
+	// never deadlocks against a compaction that holds writeMu.
+	groupMu sync.Mutex
+	groups  map[string]*groupState
+
+	// wake is broadcast whenever new committed messages, an acknowledgement
+	// or an abandonment may unblock a Claim call. Sessions wait on it with
+	// groupMu held.
+	wake *sync.Cond
+}
+
+// groupState is the in-memory, per-(topic, group) consumer group state. The
+// durable source of truth is the topic log's frameGroupEnable/frameGroupAck
+// event stream (or a compacted frameGroupState after a rewrite).
+type groupState struct {
+	name     string
+	startSeq uint64 // first seq the group is responsible for
+
+	// watermark is the highest seq such that every seq in
+	// [startSeq, watermark] has been acknowledged. Pending holds acknowledged
+	// sequences above the watermark (out-of-order acks).
+	watermark uint64
+	pending   map[uint64]struct{}
+
+	// inFlight maps an in-process delivery epoch to the delivered seq. A seq
+	// present here has exactly one confirmable delivery in the group.
+	inFlight  map[uint64]uint64
+	nextEpoch uint64
+
+	acking   int  // >0 while a durable ack append holds writeMu; Abandon waits
+	closed   bool // set by Store.Close so waiting Claims wake up and fail
+	sessions map[*ConsumerSession]struct{}
 }
 
 // Store is a locally persistent, multi-topic atomic batch log.
@@ -177,8 +218,10 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("recover commit WAL: %w", err)
 	}
 
-	// Discover topics that must be recovered: explicitly configured volumes
-	// and every topic referenced by a committed batch.
+	// Discover topics that must be recovered: explicitly configured volumes,
+	// every topic referenced by a committed batch, and every default-layout
+	// topic directory left on disk (a topic may contain consumer group state
+	// without any retained committed message).
 	names := make(map[string]struct{})
 	for topic := range cfg.TopicDirs {
 		names[topic] = struct{}{}
@@ -193,6 +236,9 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		}
 	}
 	s.committedMu.RUnlock()
+	for _, topic := range s.discoverDefaultTopics() {
+		names[topic] = struct{}{}
+	}
 
 	for topic := range names {
 		t, err := s.getTopic(topic)
@@ -251,15 +297,20 @@ func (s *Store) recoverCommitLog(ctx context.Context) error {
 	return nil
 }
 
-// recoverTopic rebuilds the in-memory committed index for one topic and
-// rewrites its log so that torn tails, orphaned (never committed) prepare
-// frames and the reclaimed retention prefix are removed.
+// recoverTopic rebuilds the in-memory committed index and consumer group
+// states for one topic and rewrites its log so that torn tails, orphaned
+// (never committed) prepare frames and the reclaimed retention prefix are
+// removed.
 func (s *Store) recoverTopic(ctx context.Context, t *topicState) error {
 	if seq, ok, err := t.vol.LoadRetention(ctx); err != nil {
 		return fmt.Errorf("load retention: %w", err)
 	} else if ok {
 		t.indexMu.Lock()
 		t.boundary = seq
+		// Until group states are rebuilt and the first compaction runs, the
+		// persisted boundary is the effective physical floor: an existing
+		// store may already have been compacted before this process opened it.
+		t.floor = seq
 		t.indexMu.Unlock()
 	}
 
@@ -271,6 +322,69 @@ func (s *Store) recoverTopic(ctx context.Context, t *topicState) error {
 	t.indexMu.Lock()
 	defer t.indexMu.Unlock()
 
+	t.groupMu.Lock()
+	defer t.groupMu.Unlock()
+
+	// Pass 1 — rebuild every consumer group's durable state. This must finish
+	// before the reclaim floor can be computed, because the floor is clamped
+	// by the weakest group's acknowledged prefix and group events interleave
+	// with message frames in the log.
+	for _, fr := range frames {
+		switch fr.Type {
+		case frameGroupEnable:
+			ev, err := decodeGroupEnable(fr.Payload)
+			if err != nil {
+				return fmt.Errorf("decode group enable at %d: %w", fr.Offset, err)
+			}
+			g := t.getOrCreateGroupLocked(ev.Group)
+			// A later enable frame for an existing group is the durable
+			// truth; reset state rebuilt from earlier events.
+			g.startSeq = ev.StartSeq
+			g.watermark = ev.StartSeq - 1
+			g.pending = map[uint64]struct{}{}
+
+		case frameGroupAck:
+			ev, err := decodeGroupAck(fr.Payload)
+			if err != nil {
+				return fmt.Errorf("decode group ack at %d: %w", fr.Offset, err)
+			}
+			if g, ok := t.groups[ev.Group]; ok {
+				applyAckLocked(g, ev.Seq)
+			} else {
+				// Ack for a group whose enable frame was torn away (or never
+				// reached disk): the group does not exist, so the event is
+				// dropped.
+				s.logger.Debug("Dropping ack for unknown group during recovery", watermill.LogFields{
+					"topic": t.name, "group": ev.Group, "seq": ev.Seq, "offset": fr.Offset,
+				})
+			}
+
+		case frameGroupState:
+			ev, err := decodeGroupState(fr.Payload)
+			if err != nil {
+				return fmt.Errorf("decode group state at %d: %w", fr.Offset, err)
+			}
+			g := t.getOrCreateGroupLocked(ev.Group)
+			g.startSeq = ev.StartSeq
+			// Watermark was persisted directly; only derive the anchor when an
+			// older log format stored zero for a mid-log group without acks.
+			g.watermark = ev.Watermark
+			if g.watermark == 0 && ev.StartSeq > 1 {
+				g.watermark = ev.StartSeq - 1
+			}
+			g.pending = make(map[uint64]struct{}, len(ev.Pending))
+			for _, seq := range ev.Pending {
+				g.pending[seq] = struct{}{}
+			}
+		}
+	}
+
+	// The physical reclaim floor is the operator retention boundary clamped
+	// by the durable commit watermark and by every enabled group's safe
+	// prefix: a group still owes every seq above its watermark.
+	reclaim := t.reclaimFloorLocked()
+
+	// Pass 2 — rebuild the committed message index and the rewritten log.
 	rewrite := make([][]byte, 0, len(frames))
 	for _, fr := range frames {
 		switch fr.Type {
@@ -299,7 +413,7 @@ func (s *Store) recoverTopic(ctx context.Context, t *topicState) error {
 			kept := make([]canonicalRecord, 0, count)
 			for j, m := range pp.Messages {
 				seq := part.SeqStart + uint64(j)
-				if seq <= t.boundary {
+				if seq <= reclaim {
 					continue
 				}
 				t.index[seq] = &indexedMessage{
@@ -317,7 +431,7 @@ func (s *Store) recoverTopic(ctx context.Context, t *topicState) error {
 			}
 			switch {
 			case len(kept) == 0:
-				// Whole part is inside the retention boundary.
+				// Whole part is inside the reclaim floor.
 			case len(kept) == len(pp.Messages):
 				// Nothing reclaimed: keep the original frame byte-for-byte.
 				rewrite = append(rewrite, fr.Raw)
@@ -332,7 +446,7 @@ func (s *Store) recoverTopic(ctx context.Context, t *topicState) error {
 			}
 			kept := make([]canonicalRecord, 0, len(recs))
 			for _, r := range recs {
-				if r.TopicSeq <= t.boundary {
+				if r.TopicSeq <= reclaim {
 					continue
 				}
 				if _, ok := s.committedBatch[r.BatchID]; !ok {
@@ -352,9 +466,24 @@ func (s *Store) recoverTopic(ctx context.Context, t *topicState) error {
 				rewrite = append(rewrite, encodeFrame(frameTopicRecords, encodeTopicRecords(kept)))
 			}
 
+		case frameGroupEnable, frameGroupAck, frameGroupState:
+			// Group events are re-emitted below as one compact state frame per
+			// group, so the event stream itself is dropped here.
+			continue
+
 		default:
 			return fmt.Errorf("unknown frame type %d at offset %d in topic %q", fr.Type, fr.Offset, t.name)
 		}
+	}
+
+	// Emit one self-describing state frame per group, in sorted group order.
+	groupNames := make([]string, 0, len(t.groups))
+	for name := range t.groups {
+		groupNames = append(groupNames, name)
+	}
+	sort.Strings(groupNames)
+	for _, name := range groupNames {
+		rewrite = append(rewrite, encodeFrame(frameGroupState, encodeGroupState(t.groups[name])))
 	}
 
 	// Rebuild the per-topic cursor from durable commit records so future
@@ -367,10 +496,44 @@ func (s *Store) recoverTopic(ctx context.Context, t *topicState) error {
 		}
 	}
 
+	t.floor = reclaim
+
 	if err := t.vol.Rewrite(ctx, rewrite); err != nil {
 		return fmt.Errorf("normalize topic log: %w", err)
 	}
 	return nil
+}
+
+// getOrCreateGroupLocked returns the group state, creating an empty one.
+// Caller holds groupMu (during recovery the index lock is held too).
+func (t *topicState) getOrCreateGroupLocked(name string) *groupState {
+	if g, ok := t.groups[name]; ok {
+		return g
+	}
+	g := &groupState{
+		name:     name,
+		pending:  make(map[uint64]struct{}),
+		inFlight: make(map[uint64]uint64),
+		sessions: make(map[*ConsumerSession]struct{}),
+	}
+	t.groups[name] = g
+	return g
+}
+
+// reclaimFloorLocked computes the highest sequence that may physically be
+// reclaimed from the topic: the operator retention boundary, clamped to every
+// enabled group's acknowledged safe prefix (a group still owes every seq above
+// its watermark). The durable commit watermark clamp is applied by callers
+// where it is known (compaction); recovery only replays committed data.
+// Caller holds indexMu and groupMu.
+func (t *topicState) reclaimFloorLocked() uint64 {
+	floor := t.boundary
+	for _, g := range t.groups {
+		if g.watermark < floor {
+			floor = g.watermark
+		}
+	}
+	return floor
 }
 
 func findCommitPart(rec commitRecord, topic string) (commitPart, bool) {
@@ -380,6 +543,49 @@ func findCommitPart(rec commitRecord, topic string) (commitPart, bool) {
 		}
 	}
 	return commitPart{}, false
+}
+
+// discoverDefaultTopics returns topic names whose default-layout directory
+// exists under RootDir/topics. Custom TopicDirs/Volumes are handled by the
+// explicit config-based discovery in Open.
+func (s *Store) discoverDefaultTopics() []string {
+	base := filepath.Join(s.cfg.RootDir, "topics")
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		s.logger.Debug("Could not scan default topics directory", watermill.LogFields{"dir": base})
+		return nil
+	}
+	var topics []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if topic, ok := decodeDefaultTopicDir(e.Name()); ok {
+			topics = append(topics, topic)
+		}
+	}
+	return topics
+}
+
+// decodeDefaultTopicDir reverses TopicDirName for the common url.PathEscape
+// layout. Names hashed for safety/length cannot be reversed and such topics
+// must be listed explicitly in Config to be recovered; their directory is
+// simply ignored here.
+func decodeDefaultTopicDir(name string) (string, bool) {
+	if strings.HasPrefix(name, "t-") {
+		return "", false
+	}
+	decoded, err := url.PathUnescape(name)
+	if err != nil || decoded == "" || decoded == "." || decoded == ".." {
+		return "", false
+	}
+	if TopicDirName(decoded) != name {
+		return "", false
+	}
+	return decoded, true
 }
 
 // getTopic returns the topic state, creating its volume on first use.
@@ -402,10 +608,12 @@ func (s *Store) getTopic(name string) (*topicState, error) {
 		return nil, err
 	}
 	t = &topicState{
-		name:  name,
-		vol:   vol,
-		index: make(map[uint64]*indexedMessage),
+		name:   name,
+		vol:    vol,
+		index:  make(map[uint64]*indexedMessage),
+		groups: make(map[string]*groupState),
 	}
+	t.wake = sync.NewCond(&t.groupMu)
 	s.topics[name] = t
 	return t, nil
 }
@@ -576,6 +784,14 @@ func (s *Store) PublishBatch(ctx context.Context, batch Batch) (*Commit, error) 
 
 	s.point.Store(commitSeq)
 
+	// Wake every waiting consumer session: newly committed messages may now be
+	// claimable by their groups.
+	wakeTargets := make([]*topicState, 0, len(published))
+	for _, p := range published {
+		wakeTargets = append(wakeTargets, p.t)
+	}
+	s.broadcastWake(wakeTargets)
+
 	commit := &Commit{Seq: commitSeq, BatchID: batchID, Parts: make([]TopicCommit, 0, len(rec.Parts))}
 	for _, p := range rec.Parts {
 		commit.Parts = append(commit.Parts, TopicCommit{
@@ -635,6 +851,15 @@ func (s *Store) Close() error {
 	s.topicsMu.RUnlock()
 
 	for _, t := range topics {
+		// Wake waiting Claims so they fail fast with ErrClosed instead of
+		// blocking forever on a topic that is being shut down.
+		t.groupMu.Lock()
+		for _, g := range t.groups {
+			g.closed = true
+		}
+		t.wake.Broadcast()
+		t.groupMu.Unlock()
+
 		if err := t.vol.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -642,6 +867,42 @@ func (s *Store) Close() error {
 
 	s.logger.Info("Batch log closed", nil)
 	return firstErr
+}
+
+// broadcastWake notifies waiting consumer sessions on the given topics.
+func (s *Store) broadcastWake(topics []*topicState) {
+	for _, t := range topics {
+		t.groupMu.Lock()
+		t.wake.Broadcast()
+		t.groupMu.Unlock()
+	}
+}
+
+// applyAckLocked records one acknowledged sequence in a group, advancing the
+// contiguous acknowledged watermark across any pending out-of-order acks.
+// The watermark is anchored just before the group's start sequence so groups
+// created mid-log (startSeq > 1) advance correctly. Acknowledging a sequence
+// below the watermark or one already pending is a no-op (acks are idempotent).
+// Caller holds groupMu.
+func applyAckLocked(g *groupState, seq uint64) {
+	if g.watermark == 0 && g.startSeq > 1 {
+		g.watermark = g.startSeq - 1
+	}
+	if seq <= g.watermark {
+		return
+	}
+	if _, ok := g.pending[seq]; ok {
+		return
+	}
+	g.pending[seq] = struct{}{}
+	for {
+		next := g.watermark + 1
+		if _, ok := g.pending[next]; !ok {
+			break
+		}
+		delete(g.pending, next)
+		g.watermark = next
+	}
 }
 
 // CommitPoint returns the latest durable committed sequence.

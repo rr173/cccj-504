@@ -48,6 +48,21 @@ const (
 	// by compaction/recovery rewrites. Each record carries its final per-topic
 	// sequence and the full Watermill message.
 	frameTopicRecords byte = 3
+
+	// frameGroupEnable records the durable creation of a consumer group on a
+	// topic. It carries the first per-topic sequence the group is responsible
+	// for (the first retained committed message at enable time).
+	frameGroupEnable byte = 4
+
+	// frameGroupAck records one message acknowledgement made by a consumer
+	// group. Acks may land out of order; each frame completes exactly the
+	// message with the given per-topic sequence.
+	frameGroupAck byte = 5
+
+	// frameGroupState is a compacted, self-describing snapshot of one consumer
+	// group's full state, emitted by log rewrites in place of its enable/ack
+	// event stream.
+	frameGroupState byte = 6
 )
 
 // Frame is one decoded on-disk frame. Raw is the complete encoded frame
@@ -449,4 +464,128 @@ func cloneMessage(m *message.Message) *message.Message {
 		}
 	}
 	return cp
+}
+
+// ---- consumer group event payloads ----------------------------------------
+//
+// Group metadata shares the topic's framed log (same magic/version/CRC framing)
+// so a torn tail is detected and discarded exactly like message frames. Every
+// event is one complete frame: a crash mid-write leaves only a torn tail, never
+// a half-applied acknowledgement.
+
+type groupEnablePayload struct {
+	Group    string
+	StartSeq uint64
+}
+
+func encodeGroupEnable(group string, startSeq uint64) []byte {
+	buf := make([]byte, 0, 32)
+	buf = appendString(buf, group)
+	buf = appendUint64(buf, startSeq)
+	return buf
+}
+
+func decodeGroupEnable(payload []byte) (groupEnablePayload, error) {
+	r := &byteReader{buf: payload}
+	group, err := r.readString()
+	if err != nil {
+		return groupEnablePayload{}, fmt.Errorf("decode group enable name: %w", err)
+	}
+	startSeq, err := r.readUint64()
+	if err != nil {
+		return groupEnablePayload{}, fmt.Errorf("decode group enable start: %w", err)
+	}
+	if r.pos != len(payload) {
+		return groupEnablePayload{}, fmt.Errorf("group enable payload has %d trailing bytes", len(payload)-r.pos)
+	}
+	return groupEnablePayload{Group: group, StartSeq: startSeq}, nil
+}
+
+type groupAckPayload struct {
+	Group string
+	Seq   uint64
+}
+
+func encodeGroupAck(group string, seq uint64) []byte {
+	buf := make([]byte, 0, 32)
+	buf = appendString(buf, group)
+	buf = appendUint64(buf, seq)
+	return buf
+}
+
+func decodeGroupAck(payload []byte) (groupAckPayload, error) {
+	r := &byteReader{buf: payload}
+	group, err := r.readString()
+	if err != nil {
+		return groupAckPayload{}, fmt.Errorf("decode group ack name: %w", err)
+	}
+	ackSeq, err := r.readUint64()
+	if err != nil {
+		return groupAckPayload{}, fmt.Errorf("decode group ack seq: %w", err)
+	}
+	if r.pos != len(payload) {
+		return groupAckPayload{}, fmt.Errorf("group ack payload has %d trailing bytes", len(payload)-r.pos)
+	}
+	return groupAckPayload{Group: group, Seq: ackSeq}, nil
+}
+
+// groupStatePayload is the compacted representation of one group's durable
+// state. Pending sequences are sorted.
+type groupStatePayload struct {
+	Group     string
+	StartSeq  uint64
+	Watermark uint64
+	Pending   []uint64
+}
+
+func encodeGroupState(g *groupState) []byte {
+	pending := make([]uint64, 0, len(g.pending))
+	for seq := range g.pending {
+		pending = append(pending, seq)
+	}
+	sort.Slice(pending, func(i, j int) bool { return pending[i] < pending[j] })
+
+	buf := make([]byte, 0, 32+8*len(pending))
+	buf = appendString(buf, g.name)
+	buf = appendUint64(buf, g.startSeq)
+	buf = appendUint64(buf, g.watermark)
+	buf = appendUint32(buf, uint32(len(pending)))
+	for _, seq := range pending {
+		buf = appendUint64(buf, seq)
+	}
+	return buf
+}
+
+func decodeGroupState(payload []byte) (groupStatePayload, error) {
+	r := &byteReader{buf: payload}
+	group, err := r.readString()
+	if err != nil {
+		return groupStatePayload{}, fmt.Errorf("decode group state name: %w", err)
+	}
+	startSeq, err := r.readUint64()
+	if err != nil {
+		return groupStatePayload{}, fmt.Errorf("decode group state start: %w", err)
+	}
+	watermark, err := r.readUint64()
+	if err != nil {
+		return groupStatePayload{}, fmt.Errorf("decode group state watermark: %w", err)
+	}
+	count, err := r.readUint32()
+	if err != nil {
+		return groupStatePayload{}, fmt.Errorf("decode group state pending count: %w", err)
+	}
+	pending := make([]uint64, 0, count)
+	for i := uint32(0); i < count; i++ {
+		seq, err := r.readUint64()
+		if err != nil {
+			return groupStatePayload{}, fmt.Errorf("decode group state pending seq %d: %w", i, err)
+		}
+		pending = append(pending, seq)
+	}
+	if r.pos != len(payload) {
+		return groupStatePayload{}, fmt.Errorf("group state payload has %d trailing bytes", len(payload)-r.pos)
+	}
+	return groupStatePayload{
+		Group: group, StartSeq: startSeq, Watermark: watermark, Pending: pending,
+	}, nil
 }

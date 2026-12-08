@@ -119,15 +119,18 @@ func (s *Store) openSnapshot(ctx context.Context, point uint64, requested []stri
 		}
 
 		t.indexMu.RLock()
-		boundary := t.boundary
+		// Hide the physically reclaimed prefix (the floor), not the operator
+		// boundary: with consumer groups the two may differ because a group can
+		// block reclamation beyond its acknowledged prefix.
+		floor := t.floor
 		entries := make([]*indexedMessage, 0, len(t.index))
 		for _, im := range t.index {
 			// Fixed at point: only commits up to the snapshot's commit seq.
 			if im.commitSeq > point {
 				continue
 			}
-			// New snapshots never expose the processed retention prefix.
-			if im.topicSeq <= boundary {
+			// New snapshots never expose a prefix that was physically reclaimed.
+			if im.topicSeq <= floor {
 				continue
 			}
 			entries = append(entries, im)
