@@ -1,0 +1,21 @@
+{
+  "mode": "legacy",
+  "amqp": {
+    "url": "amqp://guest:guest@rabbitmq:5672/",
+    "topic": "notifications",
+    "consumer_group": "notification-workers",
+    "prefetch": 32
+  },
+  "nats": {
+    "url": "nats://nats:4222",
+    "stream": "NOTIFICATIONS",
+    "topic": "notifications",
+    "consumer_group": "notification-workers",
+    "durable": "notification-workers"
+  },
+  "postgres": {
+    "url": "postgres://notification:notification@postgres:5432/notifications?sslmode=disable",
+    "max_open_conns": 10,
+    "notify_queue_name": "notification_outbox"
+  }
+}
