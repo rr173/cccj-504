@@ -185,6 +185,13 @@ func (s *Store) Compact(ctx context.Context, topic string) (CompactReport, error
 	t.floor = reclaim
 	t.indexMu.Unlock()
 
+	// Durably record how far this rewrite actually reclaimed. On a later
+	// reopen the floor, not the potentially larger operator boundary, defines
+	// which prefix is physically absent from the log.
+	if err := t.vol.StorePhysicalFloor(ctx, reclaim); err != nil {
+		return report, fmt.Errorf("persist physical floor for %q: %w", topic, err)
+	}
+
 	s.logger.Info("Topic log compacted", watermill.LogFields{
 		"topic":              topic,
 		"boundary":           boundary,

@@ -56,6 +56,17 @@ type Volume interface {
 	// StoreRetention durably persists the per-topic retention boundary.
 	StoreRetention(ctx context.Context, throughSeq uint64) error
 
+	// LoadPhysicalFloor returns the highest sequence that was physically
+	// reclaimed by the most recent log rewrite. ok is false when no floor has
+	// been recorded (an existing log predates the sidecar, or the log was
+	// never compacted). Unlike the operator retention boundary, the floor only
+	// ever advances when bytes are actually removed, so messages above it are
+	// guaranteed to still exist in the log.
+	LoadPhysicalFloor(ctx context.Context) (throughSeq uint64, ok bool, err error)
+
+	// StorePhysicalFloor durably persists the physical reclaim floor.
+	StorePhysicalFloor(ctx context.Context, throughSeq uint64) error
+
 	// Close releases file handles.
 	Close() error
 }
@@ -67,12 +78,13 @@ var ErrVolumeClosed = errors.New("batchlog: volume closed")
 // is a single append-only file (default "log.wal"); Rewrite replaces it
 // atomically via a temp file + rename.
 type OSVolume struct {
-	dir      string
-	logName  string
-	retName  string
-	logger   watermill.LoggerAdapter
-	noFsync  bool
-	filePerm os.FileMode
+	dir       string
+	logName   string
+	retName   string
+	floorName string
+	logger    watermill.LoggerAdapter
+	noFsync   bool
+	filePerm  os.FileMode
 
 	mu     sync.Mutex
 	f      *os.File
@@ -93,6 +105,11 @@ func WithRetentionFileName(name string) OSVolumeOption {
 	return func(v *OSVolume) { v.retName = name }
 }
 
+// WithPhysicalFloorFileName overrides the physical floor sidecar file name.
+func WithPhysicalFloorFileName(name string) OSVolumeOption {
+	return func(v *OSVolume) { v.floorName = name }
+}
+
 // WithoutFsync disables file syncs. It is intended only for benchmarks and
 // tests that do not exercise crash durability.
 func WithoutFsync() OSVolumeOption {
@@ -108,11 +125,12 @@ func NewOSVolume(dir string, opts ...OSVolumeOption) (*OSVolume, error) {
 		return nil, fmt.Errorf("create volume dir %q: %w", dir, err)
 	}
 	v := &OSVolume{
-		dir:      dir,
-		logName:  "log.wal",
-		retName:  "retention.meta",
-		logger:   watermill.NopLogger{},
-		filePerm: 0o644,
+		dir:       dir,
+		logName:   "log.wal",
+		retName:   "retention.meta",
+		floorName: "floor.meta",
+		logger:    watermill.NopLogger{},
+		filePerm:  0o644,
 	}
 	for _, opt := range opts {
 		opt(v)
@@ -126,6 +144,8 @@ func (v *OSVolume) Dir() string { return v.dir }
 func (v *OSVolume) logPath() string { return filepath.Join(v.dir, v.logName) }
 
 func (v *OSVolume) retentionPath() string { return filepath.Join(v.dir, v.retName) }
+
+func (v *OSVolume) floorPath() string { return filepath.Join(v.dir, v.floorName) }
 
 // openActiveLocked opens (or reopens after a Rewrite) the append handle.
 // Caller holds v.mu.
@@ -367,6 +387,69 @@ func (v *OSVolume) StoreRetention(ctx context.Context, throughSeq uint64) error 
 	}
 	if err := os.Rename(tmpName, v.retentionPath()); err != nil {
 		return fmt.Errorf("replace retention %q: %w", v.retName, err)
+	}
+	if !v.noFsync {
+		if err := syncDir(v.dir); err != nil {
+			return fmt.Errorf("fsync volume dir %q: %w", v.dir, err)
+		}
+	}
+	return nil
+}
+
+// LoadPhysicalFloor implements Volume. It shares the 12-byte CRC'd layout of
+// the retention sidecar.
+func (v *OSVolume) LoadPhysicalFloor(ctx context.Context) (uint64, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	data, err := os.ReadFile(v.floorPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("read physical floor %q: %w", v.floorName, err)
+	}
+	if len(data) != 12 {
+		return 0, false, fmt.Errorf("physical floor file %q has invalid length %d", v.floorName, len(data))
+	}
+	seq := binary.LittleEndian.Uint64(data[:8])
+	crc := binary.LittleEndian.Uint32(data[8:12])
+	if crc32.ChecksumIEEE(data[:8]) != crc {
+		return 0, false, errors.New("physical floor file CRC mismatch")
+	}
+	return seq, true, nil
+}
+
+// StorePhysicalFloor implements Volume.
+func (v *OSVolume) StorePhysicalFloor(ctx context.Context, throughSeq uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var data [12]byte
+	binary.LittleEndian.PutUint64(data[:8], throughSeq)
+	binary.LittleEndian.PutUint32(data[8:12], crc32.ChecksumIEEE(data[:8]))
+
+	tmp, err := os.CreateTemp(v.dir, "."+v.floorName+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create physical floor temp in %q: %w", v.dir, err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data[:]); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write physical floor: %w", err)
+	}
+	if !v.noFsync {
+		if err := tmp.Sync(); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("fsync physical floor: %w", err)
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close physical floor: %w", err)
+	}
+	if err := os.Rename(tmpName, v.floorPath()); err != nil {
+		return fmt.Errorf("replace physical floor %q: %w", v.floorName, err)
 	}
 	if !v.noFsync {
 		if err := syncDir(v.dir); err != nil {

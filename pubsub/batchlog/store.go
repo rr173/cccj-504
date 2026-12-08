@@ -307,12 +307,26 @@ func (s *Store) recoverTopic(ctx context.Context, t *topicState) error {
 	} else if ok {
 		t.indexMu.Lock()
 		t.boundary = seq
-		// Until group states are rebuilt and the first compaction runs, the
-		// persisted boundary is the effective physical floor: an existing
-		// store may already have been compacted before this process opened it.
-		t.floor = seq
 		t.indexMu.Unlock()
 	}
+
+	// The physical floor records how far the last log rewrite actually
+	// reclaimed. The operator boundary may be ahead of it (a boundary was
+	// configured but Compact has not run yet), and recovery must never treat
+	// such a merely configured prefix as gone: its bytes are still in the log.
+	// Logs written before the floor sidecar existed fall back to the boundary,
+	// matching their historical behavior (a reopen always normalized them).
+	physicalFloor, floorKnown, err := t.vol.LoadPhysicalFloor(ctx)
+	if err != nil {
+		return fmt.Errorf("load physical floor: %w", err)
+	}
+	t.indexMu.Lock()
+	if floorKnown {
+		t.floor = physicalFloor
+	} else {
+		t.floor = t.boundary
+	}
+	t.indexMu.Unlock()
 
 	frames, _, err := t.vol.Scan(ctx)
 	if err != nil {
@@ -379,10 +393,19 @@ func (s *Store) recoverTopic(ctx context.Context, t *topicState) error {
 		}
 	}
 
-	// The physical reclaim floor is the operator retention boundary clamped
-	// by the durable commit watermark and by every enabled group's safe
-	// prefix: a group still owes every seq above its watermark.
-	reclaim := t.reclaimFloorLocked()
+	// During recovery the reclaim floor is the physical floor recorded by the
+	// last log rewrite (or, for logs predating the floor sidecar, the boundary
+	// — such logs were always normalized on reopen). The operator boundary can
+	// be larger: a boundary configured after the last compaction describes
+	// permission to reclaim, not an actual removal, and the bytes it covers
+	// are still in the log and must be rebuilt into the index. Group events
+	// have already been replayed above, so a group's safe prefix never exceeds
+	// the floor a prior rewrite was allowed to reach.
+	reclaim := t.floor
+	groupClamped := t.reclaimFloorLocked()
+	if groupClamped < reclaim {
+		reclaim = groupClamped
+	}
 
 	// Pass 2 — rebuild the committed message index and the rewritten log.
 	rewrite := make([][]byte, 0, len(frames))
@@ -500,6 +523,12 @@ func (s *Store) recoverTopic(ctx context.Context, t *topicState) error {
 
 	if err := t.vol.Rewrite(ctx, rewrite); err != nil {
 		return fmt.Errorf("normalize topic log: %w", err)
+	}
+	// The normalized log no longer contains anything <= reclaim: persist the
+	// physical floor so a subsequent reopen cannot mistake the operator
+	// boundary for the set of sequences actually missing.
+	if err := t.vol.StorePhysicalFloor(ctx, reclaim); err != nil {
+		return fmt.Errorf("persist physical floor: %w", err)
 	}
 	return nil
 }

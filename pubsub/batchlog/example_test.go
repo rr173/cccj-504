@@ -101,3 +101,72 @@ func ExampleStore_EnableConsumerGroup() {
 	// claimed seq 1: apples
 	// acked durably
 }
+
+// ExampleStore_Backup shows how to back up a running store to another
+// directory and restore a writable store from that backup without the
+// original volumes.
+func ExampleStore_Backup() {
+	srcDir, err := os.MkdirTemp("", "batchlog-backup-src-*")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(srcDir)
+	backupDir, err := os.MkdirTemp("", "batchlog-backup-dst-*")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(backupDir)
+	targetDir, err := os.MkdirTemp("", "batchlog-backup-target-*")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(targetDir)
+
+	ctx := context.Background()
+	store, err := batchlog.Open(ctx, batchlog.Config{RootDir: srcDir})
+	if err != nil {
+		panic(err)
+	}
+	if err := store.Publish("ledger", message.NewMessage("m-1", []byte("entry-1"))); err != nil {
+		panic(err)
+	}
+
+	// Capture a point-consistent, self-contained backup.
+	sink, err := batchlog.NewFileBackupSink(backupDir)
+	if err != nil {
+		panic(err)
+	}
+	report, err := store.Backup(ctx, sink)
+	if err != nil {
+		panic(err)
+	}
+	if err := store.Close(); err != nil {
+		panic(err)
+	}
+	fmt.Printf("backed up point %d\n", report.Point)
+
+	// Restore into an empty directory; the original store is not consulted.
+	restored, err := batchlog.Restore(ctx, batchlog.RestoreConfig{
+		BackupDir: backupDir,
+		RootDir:   targetDir,
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer restored.Close()
+
+	snap, err := restored.OpenSnapshot(ctx)
+	if err != nil {
+		panic(err)
+	}
+	defer snap.Close()
+	msgs, err := snap.Read("ledger")
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("restored %d message(s): %s\n", len(msgs), msgs[0].Payload)
+
+	// Output:
+	// backed up point 1
+	// restored 1 message(s): entry-1
+}

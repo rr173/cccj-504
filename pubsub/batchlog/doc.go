@@ -48,6 +48,20 @@
 //     Once a group fills its acknowledgement gap, the next Compact releases
 //     the additional space. Topics without an enabled group retain the
 //     original retention semantics.
+//   - Backup streams a self-contained copy of a running store fixed at one
+//     commit point to a BackupSink (a FileBackupSink writes it to another
+//     local directory/volume). The point is captured after the call starts and
+//     before any destination byte is written: messages and consumer progress
+//     in the bundle belong to that same point, uncommitted batches and
+//     post-point activity never appear, reclaimed prefixes stay removed while
+//     a merely configured (not yet compacted) boundary does not reclaim, and
+//     unacknowledged in-flight deliveries become claimable again after
+//     restore. A stalled destination blocks only the backup, never the live
+//     store. Restore validates the whole bundle and then stages every file in
+//     a hidden directory with atomic renames, so a crash mid-restore leaves no
+//     half-restored store and the same backup can be retried; the restored
+//     store is writable and continues the original dense numbering and
+//     cross-topic batch semantics.
 //
 // The default Store also implements message.Publisher: Publish writes a
 // single-topic batch (all messages of the call form one commit), so existing

@@ -147,6 +147,64 @@ at a different local mount; the default is
 disk write on exactly one topic while 100 sequential publishes + snapshot
 reads and inventory compaction complete on a healthy volume.
 
+## Backup and restore
+
+A running store can emit a self-contained backup (`Store.Backup`) that an
+operator restores into an empty directory (`Restore`) without the original
+store or any of the original topic volumes.
+
+- **Point capture.** `Backup` first reads the current durable `point` under
+  `commitMu`, before touching the destination. Every blob it later writes is
+  filtered to that point: commit frames with `seq <= point`, message frames
+  whose batch is committed at or below the point, and one compact
+  `frameGroupState` per enabled group captured under that topic's `groupMu`.
+  In-flight (unacknowledged) deliveries are in-memory leases and are by
+  definition not durable state, so they are not copied; after restore those
+  messages are claimable again. The operator retention boundary and the
+  physical reclaim floor are captured separately, so a boundary configured
+  past messages that no compaction has removed never makes those messages look
+  reclaimed.
+- **No lock across destination I/O.** All source scans and the point snapshot
+  complete first; the captured bytes are then streamed to a `BackupSink`. The
+  default `FileBackupSink` writes a backup directory on another local volume
+  (temp file + fsync + atomic rename per file). If the destination admits its
+  first bytes and then stalls, the backup goroutine blocks in the sink while
+  the store keeps publishing, snapshot-reading, acknowledging and compacting
+  on its own volumes; releasing the sink lets the same backup finish. A
+  `BackupSink` is an interface precisely so tests can wrap it with such a
+  gate.
+- **Bundle layout.** `commit.wal.backup` (point-filtered commit frames),
+  `topics/<encoded-topic>/log.wal.backup` (message frames plus compact group
+  state), `.../retention.meta` (operator boundary), `.../floor.meta`
+  (physical reclaim floor), and finally `manifest`, one WBL1-framed
+  `frameBackupManifest` naming the point and every topic. The manifest is the
+  completion marker: a directory without it is rejected by `Restore`, so a
+  failed or interrupted backup can never be mistaken for a whole one.
+- **Restore is staged and atomic.** `Restore` validates the manifest and
+  every blob (frame CRCs, dense commit sequences 1..point, no prepare frame
+  without a commit record, floor sidecar matching the manifest) before writing
+  anything to the target. Files are materialized in a hidden
+  `.restore-stage-*` directory and renamed into the empty root only after all
+  of them are fsynced; a `.restore-complete` marker is installed last. A
+  process exit mid-restore leaves only staging/partial files, which the next
+  attempt cleans up, so retrying the same backup into the same target always
+  works. A target containing the marker or any foreign entry is refused.
+- **Recovery on the restored store.** The staged files use the ordinary live
+  layout (`commit.wal`, `topics/.../log.wal`, `retention.meta`,
+  `floor.meta`), so `Restore` finishes by running the standard `Open`
+  recovery. Recovery now keys its reclaim filter off the physical floor
+  (`floor.meta`, falling back to the boundary only for logs that predate the
+  sidecar): re-opening a store whose boundary is ahead of its last compaction
+  no longer drops bytes that are still in the log. Every successful compaction
+  and every recovery rewrite persists the new floor.
+- **Disaster after restore.** The restored store is a normal writable store
+  with dense global/per-topic numbering continuing past the backup point. If
+  the process exits while a later cross-topic commit has only partial WAL
+  bytes, ordinary torn-tail recovery keeps the backup state plus every batch
+  whose commit record made it durable; the torn batch is invisible on every
+  topic and its sequences are never reserved.
+
+
 ## Concurrency lock order
 
 - per-topic `writeMu` serializes appends/rewrites;
@@ -195,4 +253,15 @@ runs because claims take only `groupMu`/`indexMu`, never `writeMu`.
   group still owes (`consumer_internal_test.go`, `consumer_recovery_test.go`);
 - 8 workers claiming/acking with abandons under continuous compaction plus a
   two-group interleaving/restart stress run, both under `-race`
-  (`consumer_concurrency_test.go`).
+  (`consumer_concurrency_test.go`);
+- point-fixed backup/restore of a running store with cross-topic batches,
+  compaction, out-of-order acks and in-flight deliveries; point-in-time
+  exclusion of later publishes/acks/boundaries; a destination that stalls after
+  its first bytes while the source keeps publishing, reading, acking and
+  compacting; failed-backup rejection and retry; custom-volume independence;
+  concurrent-load backups; and the boundary-vs-floor distinction
+  (`backup_test.go`);
+- hard-exit subprocess crashes during staged restore (retry into the same
+  target), a partial cross-topic commit after restore (torn WAL recovery keeps
+  only returned batches) and corrupt-blob rejection before the target is
+  touched (`backup_internal_test.go`).

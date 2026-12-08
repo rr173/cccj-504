@@ -77,6 +77,12 @@ func (v *stallVolume) LoadRetention(ctx context.Context) (uint64, bool, error) {
 func (v *stallVolume) StoreRetention(ctx context.Context, seq uint64) error {
 	return v.inner.StoreRetention(ctx, seq)
 }
+func (v *stallVolume) LoadPhysicalFloor(ctx context.Context) (uint64, bool, error) {
+	return v.inner.LoadPhysicalFloor(ctx)
+}
+func (v *stallVolume) StorePhysicalFloor(ctx context.Context, seq uint64) error {
+	return v.inner.StorePhysicalFloor(ctx, seq)
+}
 func (v *stallVolume) Close() error { return v.inner.Close() }
 
 func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
