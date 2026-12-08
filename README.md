@@ -114,6 +114,11 @@ Supported Pub/Subs:
 - SQL (MySQL / PostgreSQL) Pub/Sub [(`github.com/ThreeDotsLabs/watermill-sql/v4`)](https://github.com/ThreeDotsLabs/watermill-sql/)
 - SQLite Pub/Sub (Beta) [(`github.com/ThreeDotsLabs/watermill-sqlite/`)](https://github.com/ThreeDotsLabs/watermill-sqlite/)
 
+Built-in local packages:
+
+- [GoChannel](pubsub/gochannel/) — in-process channel Pub/Sub.
+- [BatchLog](pubsub/batchlog/) — locally persistent, multi-topic atomic batch publishing with a WAL, cross-topic read-only snapshots fixed at committed points, per-topic retention boundaries and log compaction. Each topic's log can live on an independent local volume, so a stalled volume on one topic does not block publishes, snapshot reads or compaction on healthy topics. It preserves Watermill message UUID, metadata and binary payload and also implements `message.Publisher`.
+
 All Pub/Subs implementation documentation can be found in the [documentation](https://watermill.io/pubsubs/).
 
 ## Unofficial libraries
